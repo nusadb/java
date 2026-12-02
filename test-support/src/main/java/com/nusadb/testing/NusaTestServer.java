@@ -40,7 +40,7 @@ import org.testcontainers.utility.DockerImageName;
  */
 public final class NusaTestServer {
 
-    public static final String DEFAULT_IMAGE = "nusadb/nusadb:0.1.0-beta.15";
+    public static final String DEFAULT_IMAGE = "nusadb/nusadb:0.1.0-beta.19";
 
     private static final String USER = "nusa_test";
     private static final String PASSWORD = "nusa_test_pw";
