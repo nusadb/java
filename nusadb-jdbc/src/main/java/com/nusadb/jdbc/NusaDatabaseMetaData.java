@@ -8,7 +8,9 @@ import java.sql.RowIdLifetime;
 import java.sql.SQLException;
 import java.sql.Types;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 /**
  * JDBC {@link DatabaseMetaData} for NusaDB. The introspection methods a tool such as
@@ -69,6 +71,98 @@ final class NusaDatabaseMetaData implements DatabaseMetaData {
                 r[i] = cell == null ? null : new String(cell, StandardCharsets.UTF_8);
             }
             out.add(r);
+        }
+        return out;
+    }
+
+    /**
+     * {@link #query} for a NusaDB system catalog an older server may not have: a missing table or
+     * column ({@code 42P01} / {@code 42703}) reads as no rows, so the metadata call still answers.
+     */
+    private List<String[]> optionalQuery(String sql) throws SQLException {
+        // The nusadb_* system catalogs are readable by superusers only (42501 for anyone else).
+        // Once refused on this connection they are not asked again: the extra detail they give
+        // (materialized views, enum types, routine parameters) is simply left out.
+        boolean systemCatalog = sql.contains("FROM nusadb_");
+        if (systemCatalog && connection.systemCatalogsRefused) {
+            return new ArrayList<>();
+        }
+        // Inside the caller's transaction a failed catalog query would abort it; a savepoint keeps
+        // the transaction intact whatever the answer.
+        boolean inTx = connection.inTransaction();
+        if (inTx) {
+            connection.wire.simpleQuery("SAVEPOINT nusadb_jdbc_metadata");
+        }
+        try {
+            List<String[]> rows = query(sql);
+            if (inTx) {
+                connection.wire.simpleQuery("RELEASE SAVEPOINT nusadb_jdbc_metadata");
+            }
+            return rows;
+        } catch (SQLException e) {
+            if (inTx) {
+                connection.wire.simpleQuery("ROLLBACK TO SAVEPOINT nusadb_jdbc_metadata");
+                connection.wire.simpleQuery("RELEASE SAVEPOINT nusadb_jdbc_metadata");
+            }
+            String state = e.getSQLState();
+            if ("42501".equals(state) && systemCatalog) {
+                connection.systemCatalogsRefused = true;
+                return new ArrayList<>();
+            }
+            if ("42P01".equals(state) || "42703".equals(state)) {
+                return new ArrayList<>();
+            }
+            throw e;
+        }
+    }
+
+    private static String key(String... parts) {
+        return String.join("\u0000", parts);
+    }
+
+    /**
+     * {@code COMMENT ON} text from {@code information_schema.nusadb_comments}, keyed
+     * {@code TABLE\0schema\0table} for a table, view or materialized view and
+     * {@code COLUMN\0schema\0table\0column} for a column.
+     */
+    private Map<String, String> comments(String objectType) throws SQLException {
+        Map<String, String> out = new HashMap<>();
+        for (String[] r : optionalQuery("SELECT object_type, object_schema, table_name, object_name, description "
+                + "FROM information_schema.nusadb_comments")) {
+            String type = r[0] == null ? "" : r[0].toUpperCase(java.util.Locale.ROOT);
+            if ("COLUMN".equals(objectType) && "COLUMN".equals(type)) {
+                out.put(key("COLUMN", r[1], r[2], r[3]), r[4]);
+            } else if ("TABLE".equals(objectType)
+                    && ("TABLE".equals(type) || "VIEW".equals(type) || "MATERIALIZED VIEW".equals(type))) {
+                out.put(key("TABLE", r[1], r[2] != null ? r[2] : r[3]), r[4]);
+            }
+        }
+        return out;
+    }
+
+    /** The separator NusaDB's system catalogs use inside a compound value ({@code schema␟table␟column}). */
+    private static final String CATALOG_SEPARATOR = "\u001f";
+
+    /**
+     * The enum type of each enum column, from {@code nusadb_enum_columns}, keyed
+     * {@code schema\0table\0column}: information_schema only says {@code USER-DEFINED}.
+     */
+    private Map<String, String> enumColumns() throws SQLException {
+        Map<String, String> out = new HashMap<>();
+        for (String[] r : optionalQuery("SELECT name, def FROM nusadb_enum_columns")) {
+            String[] parts = r[0] == null ? new String[0] : r[0].split(CATALOG_SEPARATOR, -1);
+            if (parts.length == 3) {
+                out.put(key(parts[0], parts[1], parts[2]), r[1]);
+            }
+        }
+        return out;
+    }
+
+    /** Names of the materialized views ({@code nusadb_matviews}); they live in {@code public}. */
+    private java.util.Set<String> materializedViews() throws SQLException {
+        java.util.Set<String> out = new java.util.HashSet<>();
+        for (String[] r : optionalQuery("SELECT name FROM nusadb_matviews")) {
+            out.add(r[0]);
         }
         return out;
     }
@@ -307,43 +401,70 @@ final class NusaDatabaseMetaData implements DatabaseMetaData {
 
     @Override
     public ResultSet getCatalogs() throws SQLException {
-        // A catalog is a whole database, so list the entire cluster via the nusadb_databases system
-        // catalog rather than information_schema.schemata (which the engine scopes to the *connected*
-        // database, so it would only ever surface one catalog). This lets a schema-tree UI show every
-        // database as a sibling node, matching how getCatalogs() is expected to behave. The
-        // nusadb_databases catalog exposes a single "name" column. Caveat: NusaDB is engine-per-database,
-        // so a connection can only query its own database; selecting another catalog needs a new
-        // connection.
+        // A catalog is a whole database. NusaDB is engine-per-database: a connection can only read
+        // and query its own database, and setCatalog cannot switch to another one. So only the
+        // connected database is listed. Listing the whole cluster made
+        // GUI tools show every other database with the connected database's tables inside it, and
+        // run queries against the wrong database after "switching" to it.
         String[] cols = {"TABLE_CAT"};
         List<String[]> out = new ArrayList<>();
-        for (String[] r : query("SELECT name FROM nusadb_databases ORDER BY name")) {
-            out.add(new String[] {r[0]});
-        }
+        out.add(new String[] {currentCatalog()});
         return rows(cols, out);
+    }
+
+    /** The connected database: the only catalog this connection can introspect or query. */
+    private String currentCatalog() throws SQLException {
+        return connection.getCatalog();
+    }
+
+    /**
+     * Whether a JDBC {@code catalog} argument selects the connected database: {@code null} means
+     * "do not narrow by catalog". Any other database cannot be read on this connection, so it
+     * matches nothing.
+     */
+    private boolean catalogMatches(String catalog) throws SQLException {
+        return catalog == null || "%".equals(catalog) || catalog.equals(currentCatalog());
+    }
+
+    /**
+     * An exact-name argument (getPrimaryKeys, getIndexInfo, getImportedKeys, ...): {@code null}
+     * means any. {@code "%"} is also taken as any, because tools such as DBeaver pass it to load the
+     * keys / indexes of every table of a schema in one call.
+     */
+    private static boolean nameMatches(String name, String value) {
+        return name == null || "%".equals(name) || name.equals(value);
     }
 
     @Override
     public ResultSet getSchemas() throws SQLException {
+        return getSchemas(null, null);
+    }
+
+    @Override
+    public ResultSet getSchemas(String catalog, String schemaPattern) throws SQLException {
         String[] cols = {"TABLE_SCHEM", "TABLE_CATALOG"};
         List<String[]> out = new ArrayList<>();
+        if (!catalogMatches(catalog)) {
+            return rows(cols, out);
+        }
         for (String[] r : query(
                 "SELECT schema_name, catalog_name FROM information_schema.schemata ORDER BY schema_name")) {
+            if (schemaPattern != null && !likeMatches(schemaPattern, r[0])) {
+                continue;
+            }
             out.add(new String[] {r[0], r[1]});
         }
         return rows(cols, out);
     }
 
     @Override
-    public ResultSet getSchemas(String catalog, String schemaPattern) throws SQLException {
-        return getSchemas();
-    }
-
-    @Override
     public ResultSet getTableTypes() throws SQLException {
         String[] cols = {"TABLE_TYPE"};
         List<String[]> out = new ArrayList<>();
-        out.add(new String[] {"TABLE"});
-        out.add(new String[] {"VIEW"});
+        // Ordered by name, as JDBC asks.
+        for (String t : new String[] {"LOCAL TEMPORARY", "MATERIALIZED VIEW", "SEQUENCE", "TABLE", "VIEW"}) {
+            out.add(new String[] {t});
+        }
         return rows(cols, out);
     }
 
@@ -355,16 +476,43 @@ final class NusaDatabaseMetaData implements DatabaseMetaData {
             "TYPE_SCHEM", "TYPE_NAME", "SELF_REFERENCING_COL_NAME", "REF_GENERATION",
         };
         List<String[]> out = new ArrayList<>();
+        if (!catalogMatches(catalog)) {
+            return rows(cols, out);
+        }
+        List<String> wanted = types == null ? null : java.util.Arrays.asList(types);
+        Map<String, String> remarks = comments("TABLE");
+        // information_schema.tables reports a materialized view as BASE TABLE; nusadb_matviews
+        // names them (they live in public).
+        java.util.Set<String> matviews = materializedViews();
+        // JDBC orders getTables rows by TABLE_TYPE, TABLE_CAT, TABLE_SCHEM and TABLE_NAME; the
+        // driver has always sorted by name, so keep that, with the schema as tie-breaker.
         for (String[] r : query("SELECT table_catalog, table_schema, table_name, table_type "
-                + "FROM information_schema.tables ORDER BY table_name")) {
-            String type = jdbcTableType(r[3]);
+                + "FROM information_schema.tables ORDER BY table_name, table_schema")) {
+            String type = "public".equals(r[1]) && matviews.contains(r[2]) ? "MATERIALIZED VIEW" : jdbcTableType(r[3]);
+            if (schemaPattern != null && !likeMatches(schemaPattern, r[1])) {
+                continue;
+            }
             if (tableNamePattern != null && !likeMatches(tableNamePattern, r[2])) {
                 continue;
             }
-            if (types != null && !java.util.Arrays.asList(types).contains(type)) {
+            if (wanted != null && !wanted.contains(type)) {
                 continue;
             }
-            out.add(new String[] {r[0], r[1], r[2], type, null, null, null, null, null, null});
+            out.add(new String[] {r[0], r[1], r[2], type, remarks.get(key("TABLE", r[1], r[2])), null, null, null, null, null});
+        }
+        // Sequences are not in information_schema.tables; JDBC lists them with TABLE_TYPE SEQUENCE.
+        if (wanted == null || wanted.contains("SEQUENCE")) {
+            String db = currentCatalog();
+            for (String[] r : optionalQuery("SELECT sequence_schema, sequence_name FROM information_schema.sequences "
+                    + "ORDER BY sequence_name, sequence_schema")) {
+                if (schemaPattern != null && !likeMatches(schemaPattern, r[0])) {
+                    continue;
+                }
+                if (tableNamePattern != null && !likeMatches(tableNamePattern, r[1])) {
+                    continue;
+                }
+                out.add(new String[] {db, r[0], r[1], "SEQUENCE", null, null, null, null, null, null});
+            }
         }
         return rows(cols, out);
     }
@@ -394,12 +542,20 @@ final class NusaDatabaseMetaData implements DatabaseMetaData {
             "SOURCE_DATA_TYPE", "IS_AUTOINCREMENT", "IS_GENERATEDCOLUMN",
         };
         List<String[]> out = new ArrayList<>();
+        if (!catalogMatches(catalog)) {
+            return rows(cols, out);
+        }
+        Map<String, String> remarks = comments("COLUMN");
+        Map<String, String> enums = enumColumns();
         for (String[] r : query("SELECT table_catalog, table_schema, table_name, column_name, "
                 + "ordinal_position, data_type, is_nullable, character_maximum_length, "
                 + "numeric_precision, numeric_scale, column_default FROM information_schema.columns "
-                + "ORDER BY table_name, ordinal_position")) {
+                + "ORDER BY table_schema, table_name, ordinal_position")) {
             String tableName = r[2];
             String columnName = r[3];
+            if (schemaPattern != null && !likeMatches(schemaPattern, r[1])) {
+                continue;
+            }
             if (tableNamePattern != null && !likeMatches(tableNamePattern, tableName)) {
                 continue;
             }
@@ -407,6 +563,7 @@ final class NusaDatabaseMetaData implements DatabaseMetaData {
                 continue;
             }
             String typeName = r[5];
+            String enumType = enums.get(key(r[1], tableName, columnName));
             boolean nullable = !"NO".equalsIgnoreCase(r[6]);
             // COLUMN_SIZE / DECIMAL_DIGITS from the reflected length & precision: the declared
             // VARCHAR(n)/CHAR(n) length, or NUMERIC(p,s) precision, else a per-type default.
@@ -420,11 +577,14 @@ final class NusaDatabaseMetaData implements DatabaseMetaData {
             // nextval('<seq>'), which (as mainstream JDBC drivers do) marks it auto-increment.
             String columnDef = r[10];
             String autoIncrement = columnDef != null && columnDef.startsWith("nextval(") ? "YES" : "NO";
+            // An enum column is a labelled string: its own type name, read and bound as text.
+            String dataType = Integer.toString(enumType != null ? Types.VARCHAR : sqlType(typeName));
             out.add(new String[] {
-                r[0], r[1], tableName, columnName, Integer.toString(sqlType(typeName)), typeName,
+                r[0], r[1], tableName, columnName, dataType, enumType != null ? enumType : typeName,
                 Integer.toString(columnSize), null, decimalDigits, "10",
                 Integer.toString(nullable ? columnNullable : columnNoNulls),
-                null, columnDef, null, null, null, r[4], nullable ? "YES" : "NO", null, null, null, null,
+                remarks.get(key("COLUMN", r[1], tableName, columnName)), columnDef, null, null, null, r[4],
+                nullable ? "YES" : "NO", null, null, null, null,
                 autoIncrement, "NO",
             });
         }
@@ -469,7 +629,12 @@ final class NusaDatabaseMetaData implements DatabaseMetaData {
             {"timestamp", Types.TIMESTAMP, 26, true, null, false, false, 6},
             {"interval", Types.OTHER, 49, true, null, false, false, 6},
             {"json", Types.OTHER, Integer.MAX_VALUE, true, null, false, false, 0},
+            {"jsonb", Types.OTHER, Integer.MAX_VALUE, true, null, false, false, 0},
             {"uuid", Types.OTHER, 36, true, null, false, false, 0},
+            {"inet", Types.OTHER, 43, true, null, false, false, 0},
+            {"cidr", Types.OTHER, 43, true, null, false, false, 0},
+            {"macaddr", Types.OTHER, 17, true, null, false, false, 0},
+            {"xml", Types.SQLXML, Integer.MAX_VALUE, true, null, false, false, 0},
             {"timetz", Types.TIME_WITH_TIMEZONE, 21, true, null, false, false, 6},
             {"timestamptz", Types.TIMESTAMP_WITH_TIMEZONE, 32, true, null, false, false, 6},
         };
@@ -494,28 +659,31 @@ final class NusaDatabaseMetaData implements DatabaseMetaData {
             "TABLE_CAT", "TABLE_SCHEM", "TABLE_NAME", "COLUMN_NAME", "KEY_SEQ", "PK_NAME",
         };
         // Collect the PRIMARY KEY constraint names (per table) from table_constraints, then expand
-        // their member columns from key_column_usage. Keyed by table+constraint so two tables that
-        // reuse a constraint name do not bleed into each other.
-        java.util.Set<String> pkConstraints = new java.util.HashSet<>();
-        for (String[] r : query("SELECT table_name, constraint_name, constraint_type "
-                + "FROM information_schema.table_constraints")) {
-            if (!"PRIMARY KEY".equalsIgnoreCase(r[2])) {
-                continue;
-            }
-            if (table != null && !table.equals(r[0])) {
-                continue;
-            }
-            pkConstraints.add(r[0] + "\u0000" + r[1]);
-        }
+        // their member columns from key_column_usage. Keyed by schema+table+constraint so two tables
+        // that reuse a constraint name (also across schemas) do not bleed into each other.
         List<String[]> out = new ArrayList<>();
+        if (!catalogMatches(catalog)) {
+            return rows(cols, out);
+        }
+        java.util.Set<String> pkConstraints = new java.util.HashSet<>();
+        for (String[] r : query("SELECT table_schema, table_name, constraint_name, constraint_type "
+                + "FROM information_schema.table_constraints")) {
+            if (!"PRIMARY KEY".equalsIgnoreCase(r[3])) {
+                continue;
+            }
+            if (!nameMatches(schema, r[0]) || !nameMatches(table, r[1])) {
+                continue;
+            }
+            pkConstraints.add(r[0] + "\u0000" + r[1] + "\u0000" + r[2]);
+        }
         // JDBC orders getPrimaryKeys rows by COLUMN_NAME (KEY_SEQ still carries the key position).
         for (String[] r : query("SELECT table_catalog, table_schema, table_name, constraint_name, "
                 + "column_name, ordinal_position FROM information_schema.key_column_usage "
                 + "ORDER BY column_name")) {
-            if (table != null && !table.equals(r[2])) {
+            if (!nameMatches(schema, r[1]) || !nameMatches(table, r[2])) {
                 continue;
             }
-            if (!pkConstraints.contains(r[2] + "\u0000" + r[3])) {
+            if (!pkConstraints.contains(r[1] + "\u0000" + r[2] + "\u0000" + r[3])) {
                 continue;
             }
             // KEY_SEQ = ordinal_position, PK_NAME = constraint_name.
@@ -527,19 +695,28 @@ final class NusaDatabaseMetaData implements DatabaseMetaData {
     @Override
     public ResultSet getImportedKeys(String catalog, String schema, String table) throws SQLException {
         // Ordered by the referenced table, then KEY_SEQ (JDBC).
-        return foreignKeys(null, table, "pk");
+        if (!catalogMatches(catalog)) {
+            return rows(FK_COLUMNS, new ArrayList<>());
+        }
+        return foreignKeys(null, null, schema, table, "pk");
     }
 
     @Override
     public ResultSet getExportedKeys(String catalog, String schema, String table) throws SQLException {
         // Ordered by the referencing table, then KEY_SEQ (JDBC).
-        return foreignKeys(table, null, "fk");
+        if (!catalogMatches(catalog)) {
+            return rows(FK_COLUMNS, new ArrayList<>());
+        }
+        return foreignKeys(schema, table, null, null, "fk");
     }
 
     @Override
     public ResultSet getCrossReference(String pc, String ps, String pt, String fc, String fs,
             String ft) throws SQLException {
-        return foreignKeys(pt, ft, "fk");
+        if (!catalogMatches(pc) || !catalogMatches(fc)) {
+            return rows(FK_COLUMNS, new ArrayList<>());
+        }
+        return foreignKeys(ps, pt, fs, ft, "fk");
     }
 
     private static final String[] FK_COLUMNS = {
@@ -571,11 +748,14 @@ final class NusaDatabaseMetaData implements DatabaseMetaData {
      * PRIMARY KEY / UNIQUE constraint) and {@code key_column_usage} (the columns of both). The n-th
      * referencing column pairs with the n-th column of the referenced constraint.
      *
-     * @param pkTable only keys pointing at this table (null: any)
-     * @param fkTable only keys declared on this table (null: any)
+     * @param pkSchema only keys pointing at a table in this schema (null: any)
+     * @param pkTable only keys pointing at this table (null or "%": any)
+     * @param fkSchema only keys declared on a table in this schema (null: any)
+     * @param fkTable only keys declared on this table (null or "%": any)
      * @param orderBy {@code "pk"} sorts by the referenced table, {@code "fk"} by the referencing one
      */
-    private ResultSet foreignKeys(String pkTable, String fkTable, String orderBy) throws SQLException {
+    private ResultSet foreignKeys(String pkSchema, String pkTable, String fkSchema, String fkTable,
+            String orderBy) throws SQLException {
         // constraint (schema + name) -> its columns in ordinal order, plus the owning table
         java.util.Map<String, List<String[]>> keyColumns = new java.util.HashMap<>();
         for (String[] r : query("SELECT constraint_schema, constraint_name, table_catalog, table_schema, "
@@ -601,9 +781,10 @@ final class NusaDatabaseMetaData implements DatabaseMetaData {
             if (fkCols == null || pkCols == null) {
                 continue;
             }
-            String fkTab = fkCols.get(0)[4];
-            String pkTab = pkCols.get(0)[4];
-            if ((fkTable != null && !fkTable.equals(fkTab)) || (pkTable != null && !pkTable.equals(pkTab))) {
+            String[] fkOwner = fkCols.get(0);
+            String[] pkOwner = pkCols.get(0);
+            if (!nameMatches(fkSchema, fkOwner[3]) || !nameMatches(fkTable, fkOwner[4])
+                    || !nameMatches(pkSchema, pkOwner[3]) || !nameMatches(pkTable, pkOwner[4])) {
                 continue;
             }
             for (int i = 0; i < fkCols.size() && i < pkCols.size(); i++) {
@@ -633,12 +814,15 @@ final class NusaDatabaseMetaData implements DatabaseMetaData {
             "FILTER_CONDITION",
         };
         List<String[]> out = new ArrayList<>();
+        if (!catalogMatches(catalog)) {
+            return rows(cols, out);
+        }
         // JDBC orders getIndexInfo rows by NON_UNIQUE, TYPE, INDEX_NAME, ORDINAL_POSITION. TYPE is a
         // constant here (tableIndexOther), so non_unique, index_name, seq_in_index suffices.
         for (String[] r : query("SELECT table_catalog, table_schema, table_name, non_unique, "
                 + "index_name, seq_in_index, column_name FROM information_schema.statistics "
                 + "ORDER BY non_unique, index_name, seq_in_index")) {
-            if (table != null && !table.equals(r[2])) {
+            if (!nameMatches(schema, r[1]) || !nameMatches(table, r[2])) {
                 continue;
             }
             boolean nonUnique = r[3] != null && !"0".equals(r[3].trim());
@@ -663,6 +847,9 @@ final class NusaDatabaseMetaData implements DatabaseMetaData {
         };
         // Functions and procedures alike, as JDBC lists them here: a function returns a result.
         List<String[]> out = new ArrayList<>();
+        if (!catalogMatches(catalog)) {
+            return rows(cols, out);
+        }
         for (String[] r : routines(schemaPattern, procedureNamePattern)) {
             int type = "FUNCTION".equalsIgnoreCase(r[3]) ? procedureReturnsResult : procedureNoResult;
             out.add(new String[] {r[0], r[1], r[2], null, null, null, null, Integer.toString(type), r[2]});
@@ -672,8 +859,8 @@ final class NusaDatabaseMetaData implements DatabaseMetaData {
 
     /**
      * {@code information_schema.routines}: catalog, schema, name and type ({@code FUNCTION} or
-     * {@code PROCEDURE}) of the routines matching the patterns. The server has no view of their
-     * parameters, so getProcedureColumns and getFunctionColumns stay empty.
+     * {@code PROCEDURE}) of the routines matching the patterns. Their parameters come from
+     * {@link #routineParameters}.
      */
     private List<String[]> routines(String schemaPattern, String namePattern) throws SQLException {
         List<String[]> out = new ArrayList<>();
@@ -686,13 +873,88 @@ final class NusaDatabaseMetaData implements DatabaseMetaData {
         return out;
     }
 
+    /**
+     * One routine's parameters as NusaDB's own catalogs record them: {@code nusadb_functions}
+     * (name, param_count, param_names, ..., return_type) and {@code nusadb_procedures} (name,
+     * param_count, out_params, param_names, ...). Each entry is {routine name, kind, comma-separated
+     * parameter names, return type or null}. The catalogs keep parameter names, not parameter types.
+     */
+    private List<String[]> routineParameters() throws SQLException {
+        List<String[]> out = new ArrayList<>();
+        for (String[] r : optionalQuery("SELECT name, param_names, return_type FROM nusadb_functions")) {
+            out.add(new String[] {r[0], "FUNCTION", r[1], r[2]});
+        }
+        for (String[] r : optionalQuery("SELECT name, param_names FROM nusadb_procedures")) {
+            out.add(new String[] {r[0], "PROCEDURE", r[1], null});
+        }
+        return out;
+    }
+
+    /**
+     * Rows for getProcedureColumns / getFunctionColumns: for each matching routine its return value
+     * (functions) and then its parameters in order. A parameter's type is not in the catalog, so it
+     * is reported as {@link Types#OTHER} with type name {@code unknown}.
+     */
+    private List<String[]> routineColumns(String schemaPattern, String namePattern, String columnPattern,
+            boolean functionsOnly, int returnKind, int inKind, int nullableUnknown) throws SQLException {
+        Map<String, String[]> params = new HashMap<>();
+        for (String[] p : routineParameters()) {
+            params.put(key(p[1], p[0]), p);
+        }
+        List<String[]> out = new ArrayList<>();
+        for (String[] routine : routines(schemaPattern, namePattern)) {
+            String kind = routine[3] == null ? "" : routine[3].toUpperCase(java.util.Locale.ROOT);
+            if (functionsOnly && !"FUNCTION".equals(kind)) {
+                continue;
+            }
+            String[] p = params.get(key(kind, routine[2]));
+            if (p == null) {
+                continue;
+            }
+            if (p[3] != null && likeMatches(columnPattern, "")) {
+                String returnType = p[3].toLowerCase(java.util.Locale.ROOT);
+                out.add(new String[] {routine[0], routine[1], routine[2], "", Integer.toString(returnKind),
+                    Integer.toString(sqlType(returnType)), returnType, "0", routine[2],
+                    Integer.toString(nullableUnknown)});
+            }
+            String names = p[2] == null ? "" : p[2].trim();
+            if (names.isEmpty()) {
+                continue;
+            }
+            int position = 0;
+            for (String name : names.split(",")) {
+                position++;
+                name = name.trim();
+                if (!likeMatches(columnPattern, name)) {
+                    continue;
+                }
+                out.add(new String[] {routine[0], routine[1], routine[2], name, Integer.toString(inKind),
+                    Integer.toString(Types.OTHER), "unknown", Integer.toString(position), routine[2],
+                    Integer.toString(nullableUnknown)});
+            }
+        }
+        return out;
+    }
+
     @Override
     public ResultSet getProcedureColumns(String catalog, String schemaPattern,
             String procedureNamePattern, String columnNamePattern) throws SQLException {
-        return empty(new String[] {
+        String[] cols = {
             "PROCEDURE_CAT", "PROCEDURE_SCHEM", "PROCEDURE_NAME", "COLUMN_NAME", "COLUMN_TYPE",
             "DATA_TYPE", "TYPE_NAME", "PRECISION", "LENGTH", "SCALE", "RADIX", "NULLABLE", "REMARKS",
-        });
+            "COLUMN_DEF", "SQL_DATA_TYPE", "SQL_DATETIME_SUB", "CHAR_OCTET_LENGTH", "ORDINAL_POSITION",
+            "IS_NULLABLE", "SPECIFIC_NAME",
+        };
+        List<String[]> out = new ArrayList<>();
+        if (!catalogMatches(catalog)) {
+            return rows(cols, out);
+        }
+        for (String[] r : routineColumns(schemaPattern, procedureNamePattern, columnNamePattern, false,
+                procedureColumnReturn, procedureColumnIn, procedureNullableUnknown)) {
+            out.add(new String[] {r[0], r[1], r[2], r[3], r[4], r[5], r[6], null, null, null, null, r[9], null,
+                null, null, null, null, r[7], "", r[8]});
+        }
+        return rows(cols, out);
     }
 
     @Override
@@ -703,6 +965,9 @@ final class NusaDatabaseMetaData implements DatabaseMetaData {
             "SPECIFIC_NAME",
         };
         List<String[]> out = new ArrayList<>();
+        if (!catalogMatches(catalog)) {
+            return rows(cols, out);
+        }
         for (String[] r : routines(schemaPattern, functionNamePattern)) {
             if ("FUNCTION".equalsIgnoreCase(r[3])) {
                 out.add(new String[] {r[0], r[1], r[2], null, Integer.toString(functionNoTable), r[2]});
@@ -714,11 +979,21 @@ final class NusaDatabaseMetaData implements DatabaseMetaData {
     @Override
     public ResultSet getFunctionColumns(String catalog, String schemaPattern,
             String functionNamePattern, String columnNamePattern) throws SQLException {
-        return empty(new String[] {
+        String[] cols = {
             "FUNCTION_CAT", "FUNCTION_SCHEM", "FUNCTION_NAME", "COLUMN_NAME", "COLUMN_TYPE",
             "DATA_TYPE", "TYPE_NAME", "PRECISION", "LENGTH", "SCALE", "RADIX", "NULLABLE", "REMARKS",
             "CHAR_OCTET_LENGTH", "ORDINAL_POSITION", "IS_NULLABLE", "SPECIFIC_NAME",
-        });
+        };
+        List<String[]> out = new ArrayList<>();
+        if (!catalogMatches(catalog)) {
+            return rows(cols, out);
+        }
+        for (String[] r : routineColumns(schemaPattern, functionNamePattern, columnNamePattern, true,
+                functionReturn, functionColumnIn, functionNullableUnknown)) {
+            out.add(new String[] {r[0], r[1], r[2], r[3], r[4], r[5], r[6], null, null, null, null, r[9], null,
+                null, r[7], "", r[8]});
+        }
+        return rows(cols, out);
     }
 
     /**
@@ -807,6 +1082,9 @@ final class NusaDatabaseMetaData implements DatabaseMetaData {
             "TABLE_CAT", "TABLE_SCHEM", "TABLE_NAME", "GRANTOR", "GRANTEE", "PRIVILEGE",
             "IS_GRANTABLE",
         };
+        if (!catalogMatches(catalog)) {
+            return rows(cols, new ArrayList<>());
+        }
         return rows(cols, tableGrants(schemaPattern, tableNamePattern, true));
     }
 
@@ -867,7 +1145,11 @@ final class NusaDatabaseMetaData implements DatabaseMetaData {
 
     @Override
     public ResultSet getClientInfoProperties() throws SQLException {
-        return empty(new String[] {"NAME", "MAX_LEN", "DEFAULT_VALUE", "DESCRIPTION"});
+        // The one property setClientInfo keeps (by the driver; see NusaConnection#setClientInfo).
+        List<String[]> out = new ArrayList<>();
+        out.add(new String[] {"ApplicationName", Integer.toString(Integer.MAX_VALUE), "",
+                "The name of the application using the connection (kept by the driver, no length limit)"});
+        return rows(new String[] {"NAME", "MAX_LEN", "DEFAULT_VALUE", "DESCRIPTION"}, out);
     }
 
     @Override
@@ -1020,7 +1302,8 @@ final class NusaDatabaseMetaData implements DatabaseMetaData {
 
     @Override
     public boolean supportsMultipleResultSets() {
-        return false;
+        // one execute of several statements returns one result per statement (getMoreResults)
+        return true;
     }
 
     @Override
@@ -1085,7 +1368,8 @@ final class NusaDatabaseMetaData implements DatabaseMetaData {
 
     @Override
     public boolean supportsSchemasInDataManipulation() {
-        return false;
+        // SELECT/INSERT/UPDATE/DELETE take schema.table
+        return true;
     }
 
     @Override
@@ -1095,17 +1379,20 @@ final class NusaDatabaseMetaData implements DatabaseMetaData {
 
     @Override
     public boolean supportsSchemasInTableDefinitions() {
-        return false;
+        // CREATE TABLE schema.table
+        return true;
     }
 
     @Override
     public boolean supportsSchemasInIndexDefinitions() {
-        return false;
+        // CREATE INDEX .. ON schema.table
+        return true;
     }
 
     @Override
     public boolean supportsSchemasInPrivilegeDefinitions() {
-        return false;
+        // GRANT .. ON schema.table
+        return true;
     }
 
     @Override

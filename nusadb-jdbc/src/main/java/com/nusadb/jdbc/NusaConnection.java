@@ -46,6 +46,8 @@ final class NusaConnection implements Connection, NusaListener {
     private volatile boolean closed;
     private boolean autoCommit = true;
     private boolean inTransaction;
+    /** Set once the server refused this user the superuser-only {@code nusadb_*} catalogs (42501). */
+    volatile boolean systemCatalogsRefused;
     private int savepointSeq;
     /** The isolation last set through {@link #setTransactionIsolation}, or null when never set. */
     private Integer isolation;
@@ -143,6 +145,54 @@ final class NusaConnection implements Connection, NusaListener {
         }
         wire.simpleQuery("COMMIT");
         return counts;
+    }
+
+    // --- two-phase commit, for NusaXAResource ---
+
+    /** Whether a transaction is open on the server (statements ran since the last commit/rollback). */
+    boolean inTransaction() {
+        return inTransaction;
+    }
+
+    /**
+     * {@code PREPARE TRANSACTION gid}: the open transaction leaves this session and waits, durably,
+     * for {@link #finishPrepared}. Returns false, preparing nothing, when no statement ran in it.
+     */
+    boolean prepareTransaction(String gid) throws SQLException {
+        ensureOpen();
+        if (!inTransaction) {
+            return false;
+        }
+        try {
+            wire.simpleQuery("PREPARE TRANSACTION " + quoteLiteral(gid));
+        } finally {
+            // Prepared or failed, the session's transaction is over (a failed PREPARE rolls it back).
+            inTransaction = false;
+        }
+        return true;
+    }
+
+    /** {@code COMMIT PREPARED gid} or {@code ROLLBACK PREPARED gid}, outside any transaction. */
+    void finishPrepared(String gid, boolean commit) throws SQLException {
+        ensureOpen();
+        if (inTransaction) {
+            throw new SQLException("nusadb: a prepared transaction cannot be finished while another one is open", "25001");
+        }
+        wire.simpleQuery((commit ? "COMMIT PREPARED " : "ROLLBACK PREPARED ") + quoteLiteral(gid));
+    }
+
+    /** The gids of the prepared transactions waiting in this database ({@code nusadb_prepared_xacts}). */
+    List<String> preparedTransactions() throws SQLException {
+        ensureOpen();
+        Wire.Result r = wire.simpleQuery("SELECT gid, database FROM nusadb_prepared_xacts");
+        List<String> out = new java.util.ArrayList<>();
+        for (List<byte[]> row : r.rows) {
+            String db = row.get(1) == null ? null : new String(row.get(1), java.nio.charset.StandardCharsets.UTF_8);
+            if (row.get(0) != null && (db == null || db.equals(wire.database))) {
+                out.add(new String(row.get(0), java.nio.charset.StandardCharsets.UTF_8));
+            }
+        }
+        return out;
     }
 
     private static SQLFeatureNotSupportedException unsupported() {
@@ -338,8 +388,15 @@ final class NusaConnection implements Connection, NusaListener {
     @Override
     public void setCatalog(String catalog) throws SQLException {
         ensureOpen();
-        // Engine-per-database: a connection is bound to one database for its lifetime
-        // (no in-connection switch), so this is inert.
+        // Engine-per-database: a connection is bound to one database for its lifetime (no
+        // in-connection switch). Naming the connected database (or null) is a no-op, as pools that
+        // restore the original catalog expect; any other database is refused rather than ignored,
+        // so statements never run against a database the caller did not ask for.
+        if (catalog != null && !catalog.equals(wire.database)) {
+            throw new SQLFeatureNotSupportedException("nusadb: cannot switch this connection to database \""
+                    + catalog + "\" (connected to \"" + wire.database + "\"); open a new connection to it",
+                    "0A000");
+        }
     }
 
     @Override
@@ -557,12 +614,18 @@ final class NusaConnection implements Connection, NusaListener {
 
     @Override
     public Map<String, Class<?>> getTypeMap() throws SQLException {
-        throw unsupported();
+        ensureOpen();
+        // No custom SQL-type mappings: every value is read as its standard Java type.
+        return new java.util.HashMap<>();
     }
 
     @Override
     public void setTypeMap(Map<String, Class<?>> map) throws SQLException {
-        throw unsupported();
+        ensureOpen();
+        if (map != null && !map.isEmpty()) {
+            // Custom UDT -> class mapping (SQLData) is not implemented; an empty map is the default.
+            throw new SQLFeatureNotSupportedException("nusadb: custom type maps are not supported");
+        }
     }
 
     /**

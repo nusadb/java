@@ -206,6 +206,11 @@ final class Wire {
         final List<String> columnTypes;
         final List<List<byte[]>> rows;
         final String tag;
+        /**
+         * The result of the next statement when one {@code Query} held several (§9.3: each statement
+         * sends its own result); {@code null} for the last one.
+         */
+        Result next;
 
         Result(List<String> columns, List<String> columnTypes, List<List<byte[]>> rows, String tag) {
             this.columns = columns;
@@ -286,12 +291,19 @@ final class Wire {
         }
     }
 
+    /**
+     * Read one reply up to {@code ReadyForQuery}. A {@code Query} holding several statements gets one
+     * result per statement (§9.3), each closed by its {@code CommandComplete}; they come back as the
+     * first result with the others chained through {@link Result#next}, in order.
+     */
     private Result collect() throws SQLException {
         List<String> columns = new ArrayList<>();
         List<String> columnTypes = new ArrayList<>();
         List<List<byte[]>> rows = new ArrayList<>();
         String tag = null;
         SQLException error = null;
+        Result first = null;
+        Result last = null;
         try {
             while (true) {
                 Protocol.Message msg = Protocol.readMessage(in);
@@ -321,9 +333,21 @@ final class Wire {
                     case Protocol.B_DATA_ROW:
                         rows.add(r.fields());
                         break;
-                    case Protocol.B_COMMAND_COMPLETE:
-                        tag = r.str();
+                    case Protocol.B_COMMAND_COMPLETE: {
+                        // One statement is done: its columns, rows and tag form one result.
+                        Result done = new Result(columns, columnTypes, rows, r.str());
+                        if (first == null) {
+                            first = done;
+                        } else {
+                            last.next = done;
+                        }
+                        last = done;
+                        columns = new ArrayList<>();
+                        columnTypes = new ArrayList<>();
+                        rows = new ArrayList<>();
+                        tag = null;
                         break;
+                    }
                     case Protocol.B_NOTIFICATION:
                         // A pending LISTEN/NOTIFY message can lead the next query's response; buffer it.
                         notifications.addLast(decodeNotification(r));
@@ -335,7 +359,16 @@ final class Wire {
                         if (error != null) {
                             throw error;
                         }
-                        return new Result(columns, columnTypes, rows, tag);
+                        if (first == null || !columns.isEmpty() || !rows.isEmpty()) {
+                            // No CommandComplete (or rows after the last one): keep what arrived.
+                            Result rest = new Result(columns, columnTypes, rows, tag);
+                            if (first == null) {
+                                first = rest;
+                            } else {
+                                last.next = rest;
+                            }
+                        }
+                        return first;
                     default:
                         break;
                 }
@@ -515,6 +548,113 @@ final class Wire {
             throw ioError(e);
         }
         return collect();
+    }
+
+    /** What {@link #describe} learnt about a statement without running it. */
+    static final class Description {
+        /** Number of {@code $n} parameters, from {@code ParameterDescription}. */
+        final int parameterCount;
+        /** Output columns; empty when the statement returns no rows ({@code NoData}). */
+        final List<String> columns;
+        final List<String> columnTypes;
+
+        Description(int parameterCount, List<String> columns, List<String> columnTypes) {
+            this.parameterCount = parameterCount;
+            this.columns = columns;
+            this.columnTypes = columnTypes;
+        }
+    }
+
+    /**
+     * Describes {@code sql} without running it (§10: Describe has no side effects): Parse into the
+     * unnamed statement, Describe it for its parameter count, Bind every parameter as NULL into the
+     * unnamed portal and Describe that for its columns, then Sync. There is no Execute.
+     */
+    synchronized Description describe(String sql) throws SQLException {
+        int parameterCount = describeParameters(sql);
+        ensureUsable();
+        try {
+            send(Protocol.parse("", sql));
+            send(Protocol.sync());
+            readDescription(null);
+            List<byte[]> nulls = new ArrayList<>();
+            for (int i = 0; i < parameterCount; i++) {
+                nulls.add(null);
+            }
+            send(Protocol.bind("", "", nulls));
+            send(Protocol.describePortal(""));
+            send(Protocol.sync());
+        } catch (IOException e) {
+            throw ioError(e);
+        }
+        List<String> columns = new ArrayList<>();
+        List<String> columnTypes = new ArrayList<>();
+        readDescription(new List[] {columns, columnTypes});
+        return new Description(parameterCount, columns, columnTypes);
+    }
+
+    /** The number of {@code $n} parameters of {@code sql}: Parse + Describe(Statement), nothing bound or run. */
+    synchronized int describeParameters(String sql) throws SQLException {
+        ensureUsable();
+        try {
+            send(Protocol.parse("", sql));
+            send(Protocol.describeStatement(""));
+            send(Protocol.sync());
+        } catch (IOException e) {
+            throw ioError(e);
+        }
+        return readDescription(null);
+    }
+
+    /**
+     * Reads one Describe reply up to ReadyForQuery. Returns the {@code ParameterDescription} count
+     * (0 when there was none); when {@code out} is given, the row description's names and types go
+     * into {@code out[0]} and {@code out[1]}.
+     */
+    @SuppressWarnings({"rawtypes", "unchecked"})
+    private int readDescription(List[] out) throws SQLException {
+        int count = 0;
+        SQLException error = null;
+        try {
+            while (true) {
+                Protocol.Message msg = Protocol.readMessage(in);
+                Protocol.Reader r = msg.reader();
+                switch (msg.type) {
+                    case Protocol.B_PARAMETER_DESCRIPTION:
+                        count = r.u16();
+                        break;
+                    case Protocol.B_ROW_DESCRIPTION:
+                    case Protocol.B_ROW_DESCRIPTION_TYPED: {
+                        boolean typedRow = msg.type == Protocol.B_ROW_DESCRIPTION_TYPED;
+                        int n = r.u16();
+                        for (int i = 0; i < n; i++) {
+                            String name = r.str();
+                            String type = typedRow ? Protocol.typeName(r.u8()) : null;
+                            if (out != null) {
+                                out[0].add(name);
+                                out[1].add(type);
+                            }
+                        }
+                        break;
+                    }
+                    case Protocol.B_NOTIFICATION:
+                        notifications.addLast(decodeNotification(r));
+                        break;
+                    case Protocol.B_ERROR:
+                        error = serverError(msg);
+                        break;
+                    case Protocol.B_READY:
+                        if (error != null) {
+                            throw error;
+                        }
+                        return count;
+                    default:
+                        break; // ParseComplete, BindComplete, NoData
+                }
+            }
+        } catch (IOException e) {
+            throw ioError(e);
+        }
     }
 
     synchronized String prepareStatement(String sql) throws SQLException {

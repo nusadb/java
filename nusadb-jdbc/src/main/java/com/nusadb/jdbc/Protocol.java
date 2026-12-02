@@ -72,6 +72,8 @@ final class Protocol {
     static final byte B_COPY_DATA = 'd'; // a COPY ... TO STDOUT data chunk
     static final byte B_COPY_DONE = 'c'; // end of the server's COPY data stream
     static final byte B_NOTIFICATION = 'A'; // async LISTEN/NOTIFY: [pid:u32][channel:str][payload:str]
+    static final byte B_PARAMETER_DESCRIPTION = 't'; // Describe(Statement): [count:u16] (§10)
+    static final byte B_NO_DATA = 'n'; // Describe(Portal) of a statement that returns no rows (§10)
 
     /**
      * Canonical type name for a {@code RowDescriptionTyped} type tag (protocol 1.1,
@@ -305,6 +307,10 @@ final class Protocol {
 
     static byte[] describePortal(String name) {
         return new Writer().u8('P').str(name).frame(T_DESCRIBE);
+    }
+
+    static byte[] describeStatement(String name) {
+        return new Writer().u8('S').str(name).frame(T_DESCRIBE);
     }
 
     static byte[] execute(String portal, long maxRows) {

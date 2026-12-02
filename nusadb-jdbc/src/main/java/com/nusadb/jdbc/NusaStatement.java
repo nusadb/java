@@ -29,6 +29,8 @@ class NusaStatement implements Statement {
     /** The SQL of the last query run through this statement, for an updatable result set. */
     private String querySql;
     private ResultSet current;
+    /** Results still to be read by {@link #getMoreResults()} when one execute ran several statements. */
+    private Wire.Result pending;
     private long updateCount = -1;
     private int fetchSize;
     private ResultSet generatedKeys;
@@ -125,6 +127,7 @@ class NusaStatement implements Statement {
     void apply(Wire.Result result) {
         closeCurrent();
         generatedKeys = null;
+        pending = result.next;
         if (!result.columns.isEmpty()) {
             NusaResultSet rs = new NusaResultSet(this, result, narrow(maxRows));
             if (concurrency == ResultSet.CONCUR_UPDATABLE) {
@@ -172,6 +175,7 @@ class NusaStatement implements Statement {
         }
         closeCurrent();
         generatedKeys = null;
+        pending = null;
         current = new NusaResultSet(this, stream, new NusaCursor(stream, fetchSize, narrow(maxRows)));
         updateCount = -1;
     }
@@ -194,6 +198,7 @@ class NusaStatement implements Statement {
     void applyGeneratedKeys(Wire.Result result) {
         generatedKeys = new NusaResultSet(this, result);
         current = null;
+        pending = null;
         updateCount = result.rows.size();
     }
 
@@ -350,16 +355,34 @@ class NusaStatement implements Statement {
         return updateCount;
     }
 
+    /**
+     * Moves to the next statement's result when the last execute ran several statements (each has
+     * its own result set or update count, in order), closing the current result set.
+     */
     @Override
     public boolean getMoreResults() {
-        current = null;
-        updateCount = -1;
-        return false;
+        return getMoreResults(Statement.CLOSE_CURRENT_RESULT);
     }
 
+    /**
+     * {@code KEEP_CURRENT_RESULT} / {@code CLOSE_ALL_RESULTS} are honoured as far as they differ here:
+     * every result is already read in full, so a kept result set simply stays readable.
+     */
     @Override
     public boolean getMoreResults(int c) {
-        return getMoreResults();
+        if (c == Statement.KEEP_CURRENT_RESULT) {
+            current = null; // not closed: the caller keeps reading it
+        } else {
+            closeCurrent();
+        }
+        generatedKeys = null;
+        Wire.Result next = pending;
+        if (next == null) {
+            updateCount = -1;
+            return false;
+        }
+        apply(next); // also moves pending on to the result after it
+        return current != null;
     }
 
     @Override

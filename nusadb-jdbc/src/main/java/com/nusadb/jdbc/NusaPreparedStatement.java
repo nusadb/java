@@ -72,6 +72,44 @@ class NusaPreparedStatement extends AbstractPreparedStatement {
         return sql;
     }
 
+    /** The server's description of this statement, asked for once (it does not run the statement). */
+    private Wire.Description description;
+
+    private Wire.Description description() throws SQLException {
+        ensureOpen();
+        if (description == null) {
+            description = connection.wire.describe(sql);
+        }
+        return description;
+    }
+
+    /**
+     * The columns the statement will return, known before it runs (the server describes it without
+     * executing it); {@code null} for a statement that returns no rows, as JDBC allows.
+     */
+    @Override
+    public java.sql.ResultSetMetaData getMetaData() throws SQLException {
+        Wire.Description d = description();
+        if (d.columns.isEmpty()) {
+            return null;
+        }
+        return new NusaResultSetMetaData(d.columns, d.columnTypes);
+    }
+
+    /** Parameter count from Describe(Statement), which needs no parameter values. */
+    private Integer parameterCount;
+
+    @Override
+    public java.sql.ParameterMetaData getParameterMetaData() throws SQLException {
+        ensureOpen();
+        if (parameterCount == null) {
+            parameterCount = description != null ? description.parameterCount : connection.wire.describeParameters(sql);
+        }
+        int count = parameterCount;
+        int returnIndex = statementIndex(1) == 0 ? 1 : 0;
+        return new NusaParameterMetaData(count + (returnIndex == 1 ? 1 : 0), returnIndex);
+    }
+
     /** Binds {@code text} with no declared type: the server types it from where it is used. */
     void setUntyped(int parameterIndex, String text) throws SQLException {
         set(parameterIndex, text == null ? null : bytes(text));

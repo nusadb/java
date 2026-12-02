@@ -224,6 +224,16 @@ public class NusaDialect extends Dialect {
         return "select * from information_schema.sequences";
     }
 
+    /**
+     * The JDBC driver lists a materialized view with TABLE_TYPE {@code MATERIALIZED VIEW}; schema
+     * validation and update must still see it, as they did when it was reported as a TABLE.
+     */
+    @Override
+    public void augmentRecognizedTableTypes(java.util.List<String> tableTypesList) {
+        super.augmentRecognizedTableTypes(tableTypesList);
+        tableTypesList.add("MATERIALIZED VIEW");
+    }
+
     @Override
     public SequenceInformationExtractor getSequenceInformationExtractor() {
         // The standard information_schema.sequences columns, which the server provides.
