@@ -486,8 +486,7 @@ final class NusaDatabaseMetaData implements DatabaseMetaData {
         java.util.Set<String> matviews = materializedViews();
         // JDBC orders getTables rows by TABLE_TYPE, TABLE_CAT, TABLE_SCHEM and TABLE_NAME; the
         // driver has always sorted by name, so keep that, with the schema as tie-breaker.
-        for (String[] r : query("SELECT table_catalog, table_schema, table_name, table_type "
-                + "FROM information_schema.tables ORDER BY table_name, table_schema")) {
+        for (String[] r : tablesAndViews()) {
             String type = "public".equals(r[1]) && matviews.contains(r[2]) ? "MATERIALIZED VIEW" : jdbcTableType(r[3]);
             if (schemaPattern != null && !likeMatches(schemaPattern, r[1])) {
                 continue;
@@ -515,6 +514,27 @@ final class NusaDatabaseMetaData implements DatabaseMetaData {
             }
         }
         return rows(cols, out);
+    }
+
+    /**
+     * Catalog, schema, name and type of every table and view, sorted by name and schema. NusaDB lists
+     * views in {@code information_schema.views} only; one that {@code information_schema.tables} also
+     * reports, as the SQL standard has it, is not repeated.
+     */
+    private List<String[]> tablesAndViews() throws SQLException {
+        List<String[]> out = query("SELECT table_catalog, table_schema, table_name, table_type "
+                + "FROM information_schema.tables");
+        java.util.Set<String> listed = new java.util.HashSet<>();
+        for (String[] r : out) {
+            listed.add(key(r[1], r[2]));
+        }
+        for (String[] r : optionalQuery("SELECT table_catalog, table_schema, table_name FROM information_schema.views")) {
+            if (listed.add(key(r[1], r[2]))) {
+                out.add(new String[] {r[0], r[1], r[2], "VIEW"});
+            }
+        }
+        out.sort(java.util.Comparator.<String[], String>comparing(r -> r[2]).thenComparing(r -> r[1]));
+        return out;
     }
 
     /**

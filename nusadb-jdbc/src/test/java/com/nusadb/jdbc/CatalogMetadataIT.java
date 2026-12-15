@@ -1,6 +1,7 @@
 package com.nusadb.jdbc;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.nusadb.testing.NusaTestServer;
@@ -85,6 +86,45 @@ class CatalogMetadataIT {
                     all(md.getTables(null, "public", "kinds%", new String[] {"MATERIALIZED VIEW"}), "TABLE_NAME"));
             assertEquals(List.of("kinds_base_it"), all(md.getTables(null, "public", "kinds%", new String[] {"TABLE"}), "TABLE_NAME"));
             assertEquals(List.of("kinds_seq_it"), all(md.getTables(null, "public", "kinds%", new String[] {"SEQUENCE"}), "TABLE_NAME"));
+        }
+    }
+
+    /** The server lists a view in information_schema.views only, not in information_schema.tables. */
+    @Test
+    void viewsAreListedWithTheirColumns() throws SQLException {
+        try (Connection c = NusaTestServer.get().connect(); Statement st = c.createStatement()) {
+            st.execute("DROP VIEW IF EXISTS listed_b_v_it");
+            st.execute("DROP TABLE IF EXISTS listed_c_it");
+            st.execute("DROP TABLE IF EXISTS listed_a_it");
+            st.execute("CREATE TABLE listed_a_it (id INT, note TEXT)");
+            st.execute("CREATE TABLE listed_c_it (id INT)");
+            st.execute("CREATE VIEW listed_b_v_it AS SELECT id, note FROM listed_a_it");
+            DatabaseMetaData md = c.getMetaData();
+            String home = c.getSchema();
+
+            try (ResultSet rs = md.getTables(null, home, "listed_b_v_it", null)) {
+                assertTrue(rs.next(), "the view is listed");
+                assertEquals(c.getCatalog(), rs.getString("TABLE_CAT"));
+                assertEquals(home, rs.getString("TABLE_SCHEM"));
+                assertEquals("VIEW", rs.getString("TABLE_TYPE"));
+                assertFalse(rs.next(), "and listed once");
+            }
+            // sorted by name among the tables
+            assertEquals(List.of("listed_a_it", "listed_b_v_it", "listed_c_it"),
+                    all(md.getTables(null, home, "listed%", null), "TABLE_NAME"));
+            assertEquals(List.of("listed_a_it", "listed_b_v_it", "listed_c_it"),
+                    all(md.getTables(null, home, "listed%", new String[] {"TABLE", "VIEW"}), "TABLE_NAME"));
+            // the type, schema, name and catalog arguments apply to views too
+            assertEquals(List.of("listed_b_v_it"),
+                    all(md.getTables(null, home, "listed%", new String[] {"VIEW"}), "TABLE_NAME"));
+            assertEquals(List.of("listed_a_it", "listed_c_it"),
+                    all(md.getTables(null, home, "listed%", new String[] {"TABLE"}), "TABLE_NAME"));
+            assertEquals(List.of(), all(md.getTables(null, "no_such_schema", "listed%", null), "TABLE_NAME"));
+            assertEquals(List.of(), all(md.getTables("no_such_db", home, "listed%", null), "TABLE_NAME"));
+
+            assertEquals(List.of("id", "note"), all(md.getColumns(null, home, "listed_b_v_it", "%"), "COLUMN_NAME"));
+            st.execute("DROP VIEW listed_b_v_it");
+            assertEquals(List.of(), all(md.getTables(null, home, "listed_b_v_it", null), "TABLE_NAME"));
         }
     }
 
