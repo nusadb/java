@@ -56,11 +56,21 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # A changed pom still starts from the last cache. setup-java's own cache starts from nothing
+      # then, and every job downloading everything at once makes Central answer 429.
+      - uses: actions/cache@v4
+        with:
+          path: ~/.m2/repository
+          key: maven-${{ github.job }}-${{ hashFiles('**/pom.xml') }}
+          restore-keys: |
+            maven-${{ github.job }}-
+            maven-integration-
+            maven-
+
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
-          cache: maven
           # Writes a settings.xml whose <server><id> is `central`, matching
           # <publishingServerId> in the release profile of the root pom.
           server-id: central

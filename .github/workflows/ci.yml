@@ -20,11 +20,21 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # A changed pom still starts from the last cache. setup-java's own cache starts from nothing
+      # then, and every job downloading everything at once makes Central answer 429.
+      - uses: actions/cache@v4
+        with:
+          path: ~/.m2/repository
+          key: maven-${{ github.job }}-${{ hashFiles('**/pom.xml') }}
+          restore-keys: |
+            maven-${{ github.job }}-
+            maven-integration-
+            maven-
+
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: ${{ matrix.java }}
-          cache: maven
 
       # One reactor build: the parent orders the modules (driver before the dialects that depend
       # on it), so nothing has to be installed by hand first.
@@ -65,11 +75,21 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # A changed pom still starts from the last cache. setup-java's own cache starts from nothing
+      # then, and every job downloading everything at once makes Central answer 429.
+      - uses: actions/cache@v4
+        with:
+          path: ~/.m2/repository
+          key: maven-${{ github.job }}-${{ hashFiles('**/pom.xml') }}
+          restore-keys: |
+            maven-${{ github.job }}-
+            maven-integration-
+            maven-
+
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: ${{ matrix.java }}
-          cache: maven
 
       - name: Integration tests (Testcontainers)
         run: mvn -B -ntp verify -Pit
@@ -87,11 +107,21 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # A changed pom still starts from the last cache. setup-java's own cache starts from nothing
+      # then, and every job downloading everything at once makes Central answer 429.
+      - uses: actions/cache@v4
+        with:
+          path: ~/.m2/repository
+          key: maven-${{ github.job }}-${{ hashFiles('**/pom.xml') }}
+          restore-keys: |
+            maven-${{ github.job }}-
+            maven-integration-
+            maven-
+
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
-          cache: maven
 
       - name: Build the release artifacts (unsigned)
         # -Dgpg.skip: no signing key on a PR build; everything else in the release profile
