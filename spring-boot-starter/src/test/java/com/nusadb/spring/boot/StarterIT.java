@@ -64,7 +64,9 @@ class StarterIT {
     @Test
     void withoutTheOverrideHikariReplacesTheConnection() throws SQLException {
         try (ConfigurableApplicationContext ctx = start(
-                "--spring.datasource.hikari.exception-override-class-name=" + HikariDefault.class.getName())) {
+                "--spring.datasource.hikari.exception-override-class-name=" + HikariDefault.class.getName(),
+                // HikariCP warns with a stack trace about the connection this test makes it drop
+                "--logging.level.com.zaxxer.hikari.pool.ProxyConnection=ERROR")) {
             assertNotSame(physicalBefore(ctx), physicalAfter(ctx));
         }
     }
