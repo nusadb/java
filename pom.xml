@@ -237,6 +237,9 @@
               <publishingServerId>central</publishingServerId>
               <autoPublish>true</autoPublish>
               <waitUntil>published</waitUntil>
+              <!-- Seconds. Central can take longer than the default 30 minutes to publish, and giving
+                   up then fails a release that is still going through. -->
+              <waitMaxTime>7200</waitMaxTime>
               <!-- Build-only modules never reach Central: the parent is flattened away and
                    test-support is internal test infrastructure. -->
               <excludeArtifacts>
