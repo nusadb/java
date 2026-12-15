@@ -16,6 +16,7 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.wait.strategy.Wait;
+import org.testcontainers.images.PullPolicy;
 import org.testcontainers.utility.DockerImageName;
 
 /**
@@ -40,7 +41,7 @@ import org.testcontainers.utility.DockerImageName;
  */
 public final class NusaTestServer {
 
-    public static final String DEFAULT_IMAGE = "nusadb/nusadb:0.1.0-beta.19";
+    public static final String DEFAULT_IMAGE = "nusadb/nusadb:latest";
 
     private static final String USER = "nusa_test";
     private static final String PASSWORD = "nusa_test_pw";
@@ -174,6 +175,10 @@ public final class NusaTestServer {
                 .withEnv("NUSADB_PASSWORD", PASSWORD)
                 .withExposedPorts(SERVER_PORT)
                 .waitingFor(Wait.forListeningPort().withStartupTimeout(Duration.ofMinutes(2)));
+        if (image.endsWith(":latest")) {
+            // Docker keeps using the copy it already has; the tag moves, so ask the registry every run.
+            c.withImagePullPolicy(PullPolicy.alwaysPull());
+        }
         c.start();
         return new NusaTestServer(c.getHost(), c.getMappedPort(SERVER_PORT), USER, PASSWORD, DATABASE,
                 "container " + image);
