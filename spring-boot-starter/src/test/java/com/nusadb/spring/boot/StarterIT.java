@@ -74,24 +74,16 @@ class StarterIT {
         try (Connection c = ctx.getBean(DataSource.class).getConnection(); Statement st = c.createStatement()) {
             // taken first: once HikariCP evicts the connection, even unwrap fails with "Connection is closed"
             NusaListener physical = c.unwrap(NusaListener.class);
-            st.execute("DROP TABLE IF EXISTS starter_item");
-            st.execute("DROP TABLE IF EXISTS starter_kind");
-            st.execute("CREATE TABLE starter_kind (id INT PRIMARY KEY, name TEXT)");
-            st.execute("CREATE TABLE starter_item (id INT PRIMARY KEY, n INT, kind_id INT)");
-            st.execute("INSERT INTO starter_kind VALUES (1, 'x')");
-            st.execute("INSERT INTO starter_item VALUES (1, 0, 1)");
-            // a subquery correlated to another table in UPDATE: the server answers 0A000
-            SQLException e = assertThrows(SQLException.class, () -> st.executeUpdate("UPDATE starter_item SET n = 1 WHERE EXISTS "
-                    + "(SELECT 1 FROM starter_kind k WHERE k.id = starter_item.kind_id AND k.name = 'x')"));
+            // raised by hand, so the test does not depend on which constructs the server supports
+            SQLException e = assertThrows(SQLException.class, () -> st.execute(
+                    "DO $$ BEGIN RAISE EXCEPTION 'not supported' USING ERRCODE = '0A000'; END $$"));
             assertEquals("0A000", e.getSQLState());
             return physical;
         }
     }
 
     private static NusaListener physicalAfter(ConfigurableApplicationContext ctx) throws SQLException {
-        try (Connection c = ctx.getBean(DataSource.class).getConnection(); Statement st = c.createStatement()) {
-            st.execute("DROP TABLE starter_item");
-            st.execute("DROP TABLE starter_kind");
+        try (Connection c = ctx.getBean(DataSource.class).getConnection()) {
             return c.unwrap(NusaListener.class);
         }
     }
