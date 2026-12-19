@@ -127,35 +127,86 @@ final class NusaConnection implements Connection, NusaListener {
     }
 
     /**
+     * More attempts a batch's own transaction gets after a write conflict or deadlock: the server's
+     * budget for a single statement in autocommit, which is what each entry of a batch had before the
+     * batch ran in a transaction of its own.
+     */
+    static final int BATCH_RETRIES = 50;
+
+    /**
      * Runs {@code batch}, which returns one update count per entry, as one transaction in autocommit
      * and as part of the open transaction otherwise. A COMMIT that fails takes every entry back, so it
      * is reported as a {@link java.sql.BatchUpdateException} whose counts are all
      * {@link Statement#EXECUTE_FAILED}.
+     *
+     * <p>In autocommit, when that transaction loses a write conflict or deadlock (SQLSTATE
+     * {@code 40001} or {@code 40P01}) and is known to be rolled back on a usable connection, the
+     * whole batch runs again from its first entry, up to {@link #BATCH_RETRIES} more times, after a
+     * short random pause as the server takes before retrying a statement. The counts, the generated
+     * keys and any exception are those of the last attempt. Inside the caller's transaction nothing
+     * is retried.
      */
     long[] batchTransaction(NusaStatement.WireCall<long[]> batch) throws SQLException {
         if (!autoCommit) {
             beginIfNeeded();
             return batch.call();
         }
-        wire.simpleQuery("BEGIN");
-        long[] counts;
-        try {
-            counts = batch.call();
-        } catch (SQLException e) {
+        for (int retries = 0; ; retries++) {
+            wire.simpleQuery("BEGIN");
+            long[] counts;
             try {
-                wire.simpleQuery("ROLLBACK");
-            } catch (SQLException rollback) {
-                e.addSuppressed(rollback);
+                counts = batch.call();
+            } catch (SQLException e) {
+                boolean rolledBack = false;
+                try {
+                    wire.simpleQuery("ROLLBACK");
+                    rolledBack = true;
+                } catch (SQLException rollback) {
+                    e.addSuppressed(rollback);
+                }
+                if (rolledBack && retryBatch(retries, e)) {
+                    pauseBeforeRetry(retries + 1, e);
+                    continue;
+                }
+                throw e;
             }
-            throw e;
+            try {
+                wire.simpleQuery("COMMIT");
+            } catch (SQLException e) {
+                // A COMMIT that fails ends the transaction: nothing of it stays.
+                if (retryBatch(retries, e)) {
+                    pauseBeforeRetry(retries + 1, e);
+                    continue;
+                }
+                throw new java.sql.BatchUpdateException("nusadb: the batch could not be committed: " + e.getMessage(),
+                        e.getSQLState(), e.getErrorCode(), Wire.undone(counts.length), e);
+            }
+            return counts;
         }
+    }
+
+    /** Whether a batch whose own transaction ended with {@code e} may run again. */
+    private boolean retryBatch(int retries, SQLException e) {
+        String state = e.getSQLState();
+        return retries < BATCH_RETRIES && ("40001".equals(state) || "40P01".equals(state))
+                && !closed && !wire.isBroken();
+    }
+
+    /**
+     * Waits before retry number {@code attempt} (1 for the first): a random time below 0.2 ms doubled
+     * per attempt and capped at 5 ms, the server's own schedule. An interrupt ends the retries with
+     * {@code cause}.
+     */
+    private static void pauseBeforeRetry(int attempt, SQLException cause) throws SQLException {
+        long ceiling = Math.min(200L << Math.min(attempt, 5), 5_000L);
         try {
-            wire.simpleQuery("COMMIT");
-        } catch (SQLException e) {
-            throw new java.sql.BatchUpdateException("nusadb: the batch could not be committed: " + e.getMessage(),
-                    e.getSQLState(), e.getErrorCode(), Wire.undone(counts.length), e);
+            java.util.concurrent.TimeUnit.MICROSECONDS.sleep(
+                    java.util.concurrent.ThreadLocalRandom.current().nextLong(ceiling));
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            cause.addSuppressed(interrupted);
+            throw cause;
         }
-        return counts;
     }
 
     // --- two-phase commit, for NusaXAResource ---

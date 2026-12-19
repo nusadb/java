@@ -252,6 +252,16 @@ deferred constraint, say) throws a `BatchUpdateException` with `EXECUTE_FAILED` 
 Releases up to 0.3.2 reported the counts the entries had before the rollback. To keep the entries
 that succeed, run them one at a time with `executeUpdate`.
 
+In autocommit mode, when the batch's own transaction loses a write conflict or a deadlock
+(SQLState `40001` or `40P01`) and has been rolled back on a usable connection, the driver runs the
+whole batch again from its first entry, as the server does for a single statement in autocommit:
+up to 50 more attempts, each after a short random pause (below 0.2 ms at first, doubling, at most
+5 ms). The update counts, generated keys and any `BatchUpdateException` are those of the last
+attempt. Any other error is not retried, and neither is a batch inside your own transaction: there
+the conflict is yours to retry, with the whole transaction. Releases up to 0.3.2 reported such a
+conflict at once for pipelined and `Statement` batches, and left rewritten and generated-key batches
+to the server, which retried each of their statements on its own.
+
 With `rewriteBatchedInserts=true`, a batch of a plain single-row `INSERT ... VALUES (...)` is sent
 as multi-row INSERTs instead, as many rows per statement as the parameter limit allows, which is
 faster still. The per-row counts are then unknown, so every entry reports
