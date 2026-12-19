@@ -237,16 +237,27 @@ bulk DML (and `DatabaseMetaData.supportsBatchUpdates()` returns `true`). `execut
 the per-entry update counts.
 
 A batch is pipelined: the entries are sent 256 at a time before their replies are read, so a
-batch of thousands of rows takes a few round trips, not one per row. In autocommit mode the whole
-batch runs as one transaction, committed when it ends: if an entry fails, the
-`BatchUpdateException` carries the counts of the entries before it and nothing of the batch is
-kept. Inside a transaction the batch is simply part of it. A batch that asks for generated keys
-(`RETURN_GENERATED_KEYS`) still runs one entry at a time.
+batch of thousands of rows takes a few round trips, not one per row. A batch that asks for generated
+keys (`RETURN_GENERATED_KEYS`) still runs one entry at a time.
+
+In autocommit mode the whole batch runs as one transaction, committed when it ends, whatever path
+it takes (pipelined, rewritten or with generated keys) and whatever the server version: if an entry
+fails, nothing of the batch is kept. Inside a transaction the batch is part of it, and a failing
+entry leaves that transaction failed, so only a rollback can end it.
+
+Either way the entries before a failing one do not take effect, and the `BatchUpdateException` says
+so: its update counts have one element per entry before the failing one (so their number is the
+index of the failing entry), each `Statement.EXECUTE_FAILED`. A batch whose `COMMIT` fails (a
+deferred constraint, say) throws a `BatchUpdateException` with `EXECUTE_FAILED` for every entry.
+Releases up to 0.3.2 reported the counts the entries had before the rollback. To keep the entries
+that succeed, run them one at a time with `executeUpdate`.
 
 With `rewriteBatchedInserts=true`, a batch of a plain single-row `INSERT ... VALUES (...)` is sent
 as multi-row INSERTs instead, as many rows per statement as the parameter limit allows, which is
 faster still. The per-row counts are then unknown, so every entry reports
-`Statement.SUCCESS_NO_INFO` (ORMs accept that). Other statements keep the pipelined path.
+`Statement.SUCCESS_NO_INFO` (ORMs accept that). When one of those INSERTs fails, the
+`BatchUpdateException` has an `EXECUTE_FAILED` count for each row of the INSERTs before it. Other
+statements keep the pipelined path.
 
 ```java
 try (PreparedStatement ps = conn.prepareStatement("INSERT INTO t VALUES ($1, $2)")) {

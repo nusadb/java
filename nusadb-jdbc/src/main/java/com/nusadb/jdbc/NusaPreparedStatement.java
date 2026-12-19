@@ -5,9 +5,11 @@ import java.io.InputStream;
 import java.io.Reader;
 import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
+import java.sql.BatchUpdateException;
 import java.sql.Date;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.SQLTimeoutException;
 import java.sql.SQLType;
 import java.sql.Time;
 import java.sql.Timestamp;
@@ -760,21 +762,49 @@ class NusaPreparedStatement extends AbstractPreparedStatement {
         if (!captureKeys) {
             return executePipelined();
         }
-        long[] counts = new long[paramBatch.size()];
-        for (int i = 0; i < paramBatch.size(); i++) {
-            Bound b = bind(typeBatch.get(i), paramBatch.get(i));
-            Wire.Result r = connection.execPrepared(b.statement(), b.values());
-            if (!r.columns.isEmpty()) {
-                // RETURNING yields one row per affected row; keep the last batch entry's keys.
-                applyGeneratedKeys(r);
-                counts[i] = r.rows.size();
-            } else {
-                counts[i] = Math.max(affected(r.tag), 0);
-            }
+        if (paramBatch.isEmpty()) {
+            return new long[0];
         }
-        paramBatch.clear();
-        typeBatch.clear();
-        return counts;
+        try {
+            // One entry at a time, so each entry's keys can be read; still one transaction in autocommit.
+            return connection.batchTransaction(() -> {
+                long[] counts = new long[paramBatch.size()];
+                for (int i = 0; i < paramBatch.size(); i++) {
+                    Bound b = bind(typeBatch.get(i), paramBatch.get(i));
+                    Wire.Result r;
+                    try {
+                        r = connection.execPrepared(b.statement(), b.values());
+                    } catch (SQLException e) {
+                        throw batchFailure("batch entry " + i, i, e);
+                    }
+                    if (!r.columns.isEmpty()) {
+                        // RETURNING yields one row per affected row; keep the last batch entry's keys.
+                        applyGeneratedKeys(r);
+                        counts[i] = r.rows.size();
+                    } else {
+                        counts[i] = Math.max(affected(r.tag), 0);
+                    }
+                }
+                return counts;
+            });
+        } finally {
+            paramBatch.clear();
+            typeBatch.clear();
+        }
+    }
+
+    /**
+     * The failure of a batch entry, or of the statement of several entries starting at {@code first},
+     * as a {@link BatchUpdateException} whose counts mark the entries before it
+     * {@link java.sql.Statement#EXECUTE_FAILED} (see {@link Wire#undone}). A query timeout stays a
+     * {@link SQLTimeoutException}.
+     */
+    private static SQLException batchFailure(String what, int first, SQLException e) {
+        if (e instanceof SQLTimeoutException || e instanceof BatchUpdateException) {
+            return e;
+        }
+        return new BatchUpdateException("nusadb: " + what + " failed: " + e.getMessage(), e.getSQLState(),
+                e.getErrorCode(), Wire.undone(first), e);
     }
 
     /**
@@ -814,32 +844,42 @@ class NusaPreparedStatement extends AbstractPreparedStatement {
     private long[] executeRewritten(InsertRewriter rewriter) throws SQLException {
         int total = paramBatch.size();
         int per = rewriter.rowsPerStatement();
-        for (int start = 0; start < total; start += per) {
-            int rows = Math.min(per, total - start);
-            int width = rewriter.paramsPerRow();
-            List<byte[]> flat = new ArrayList<>(rows * width);
-            byte[] row = rowTypes(start, rows, width);
-            byte[] tags = new byte[rows * width];
-            for (int i = start; i < start + rows; i++) {
-                flat.addAll(paramBatch.get(i));
-                System.arraycopy(row, 0, tags, (i - start) * width, width);
-            }
-            String chunk = connection.wire.prepareStatement(rewriter.sql(rows), tags);
-            try {
-                run(() -> connection.execPrepared(chunk, flat));
-            } finally {
-                try {
-                    connection.wire.closeStatement(chunk);
-                } catch (SQLException ignored) {
-                    // the statement dies with the session at the latest
+        try {
+            // Several statements, so in autocommit they need the batch's own transaction to stay one.
+            return connection.batchTransaction(() -> {
+                for (int start = 0; start < total; start += per) {
+                    int rows = Math.min(per, total - start);
+                    int width = rewriter.paramsPerRow();
+                    List<byte[]> flat = new ArrayList<>(rows * width);
+                    byte[] row = rowTypes(start, rows, width);
+                    byte[] tags = new byte[rows * width];
+                    for (int i = start; i < start + rows; i++) {
+                        flat.addAll(paramBatch.get(i));
+                        System.arraycopy(row, 0, tags, (i - start) * width, width);
+                    }
+                    try {
+                        String chunk = connection.wire.prepareStatement(rewriter.sql(rows), tags);
+                        try {
+                            run(() -> connection.execPrepared(chunk, flat));
+                        } finally {
+                            try {
+                                connection.wire.closeStatement(chunk);
+                            } catch (SQLException ignored) {
+                                // the statement dies with the session at the latest
+                            }
+                        }
+                    } catch (SQLException e) {
+                        throw batchFailure("batch entries " + start + " to " + (start + rows - 1), start, e);
+                    }
                 }
-            }
+                long[] counts = new long[total];
+                java.util.Arrays.fill(counts, java.sql.Statement.SUCCESS_NO_INFO);
+                return counts;
+            });
+        } finally {
+            paramBatch.clear();
+            typeBatch.clear();
         }
-        paramBatch.clear();
-        typeBatch.clear();
-        long[] counts = new long[total];
-        java.util.Arrays.fill(counts, java.sql.Statement.SUCCESS_NO_INFO);
-        return counts;
     }
 
     /**

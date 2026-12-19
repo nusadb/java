@@ -84,7 +84,7 @@ class BatchPipelineIT {
     }
 
     @Test
-    void anErrorInATransactionReportsTheRowsBefore() throws SQLException {
+    void anErrorInATransactionMarksTheRowsBeforeAsFailed() throws SQLException {
         try (Connection c = NusaTestServer.get().connect(); Statement st = c.createStatement()) {
             table(st);
             st.execute("INSERT INTO bp_t VALUES (300, 'taken', 0)");
@@ -98,7 +98,8 @@ class BatchPipelineIT {
                 BatchUpdateException e = assertThrows(BatchUpdateException.class, ps::executeBatch);
                 assertEquals("23505", e.getSQLState());
                 assertEquals(300, e.getUpdateCounts().length, "rows 0..299 ran before row 300 failed");
-                assertTrue(Arrays.stream(e.getUpdateCounts()).allMatch(n -> n == 1));
+                // The failure leaves the transaction failed: those rows can only be rolled back.
+                assertTrue(Arrays.stream(e.getUpdateCounts()).allMatch(n -> n == Statement.EXECUTE_FAILED));
             }
             c.rollback();
             c.setAutoCommit(true);
@@ -129,7 +130,7 @@ class BatchPipelineIT {
             st.addBatch("INSERT INTO bp_t VALUES (1001, 'b', 0)");
             BatchUpdateException e = assertThrows(BatchUpdateException.class, st::executeBatch);
             assertEquals("23505", e.getSQLState());
-            assertArrayEquals(new int[] {1}, e.getUpdateCounts());
+            assertArrayEquals(new int[] {Statement.EXECUTE_FAILED}, e.getUpdateCounts());
             assertEquals(0, count(st, "WHERE id >= 1000"), "autocommit: the failed batch left nothing behind");
             assertEquals(600, count(st, ""));
             st.execute("DROP TABLE bp_t");
@@ -149,6 +150,8 @@ class BatchPipelineIT {
                 }
                 BatchUpdateException e = assertThrows(BatchUpdateException.class, ps::executeBatch);
                 assertEquals(300, e.getUpdateCounts().length);
+                assertTrue(Arrays.stream(e.getUpdateCounts()).allMatch(n -> n == Statement.EXECUTE_FAILED),
+                        "the rows before the failing one were rolled back with it");
             }
             // In autocommit the batch is one transaction: the failure undoes all of it.
             assertEquals(1, count(st, ""), "only the row that was there before");
@@ -156,6 +159,111 @@ class BatchPipelineIT {
             st.execute("INSERT INTO bp_t VALUES (1, 'after', 0)");
             assertEquals(2, count(st, ""), "the connection is back in autocommit, not left in a transaction");
             assertTrue(c.isValid(2));
+            st.execute("DROP TABLE bp_t");
+        }
+    }
+
+    /** A batch of {@code size} rows whose row {@code at} repeats the key 100000 already in the table. */
+    private static void addRows(PreparedStatement ps, int size, int at) throws SQLException {
+        for (int i = 0; i < size; i++) {
+            ps.setInt(1, i == at ? 100_000 : i);
+            ps.setString(2, "v" + i);
+            ps.addBatch();
+        }
+    }
+
+    private static void assertNothingTookEffect(BatchUpdateException e, int at, String what) {
+        assertEquals("23505", e.getSQLState(), what);
+        assertEquals(at, e.getUpdateCounts().length, what + ": one count per row before the failing one");
+        assertTrue(Arrays.stream(e.getUpdateCounts()).allMatch(n -> n == Statement.EXECUTE_FAILED), what);
+        assertEquals(at, e.getLargeUpdateCounts().length, what);
+    }
+
+    @Test
+    void anErrorAtTheFirstMiddleOrLastRowLeavesNoneOfTheBatch() throws SQLException {
+        try (Connection c = NusaTestServer.get().connect(); Statement st = c.createStatement()) {
+            table(st);
+            st.execute("INSERT INTO bp_t VALUES (100000, 'taken', 0)");
+            for (boolean autoCommit : new boolean[] {true, false}) {
+                c.setAutoCommit(autoCommit);
+                // One chunk of rows sent with one Sync, and several.
+                for (int size : new int[] {5, 600}) {
+                    for (int at : new int[] {0, size / 2, size - 1}) {
+                        String what = "autoCommit " + autoCommit + ", " + size + " rows, failing at " + at;
+                        try (PreparedStatement ps = c.prepareStatement("INSERT INTO bp_t VALUES (?, ?, 0)")) {
+                            addRows(ps, size, at);
+                            assertNothingTookEffect(assertThrows(BatchUpdateException.class, ps::executeBatch), at, what);
+                        }
+                        if (!autoCommit) {
+                            c.rollback();
+                        }
+                        assertEquals(1, count(st, ""), what);
+                    }
+                }
+                // Statement batches too.
+                for (int at : new int[] {0, 1, 2}) {
+                    String what = "Statement batch, autoCommit " + autoCommit + ", failing at " + at;
+                    for (int i = 0; i < 3; i++) {
+                        st.addBatch("INSERT INTO bp_t VALUES (" + (i == at ? 100_000 : i) + ", 's', 0)");
+                    }
+                    assertNothingTookEffect(assertThrows(BatchUpdateException.class, st::executeBatch), at, what);
+                    if (!autoCommit) {
+                        c.rollback();
+                    }
+                    assertEquals(1, count(st, ""), what);
+                }
+            }
+            c.setAutoCommit(true);
+            st.execute("DROP TABLE bp_t");
+        }
+    }
+
+    @Test
+    void aCommitThatFailsReportsEveryRowAsFailed() throws SQLException {
+        try (Connection c = NusaTestServer.get().connect(); Statement st = c.createStatement()) {
+            st.execute("DROP TABLE IF EXISTS bp_d");
+            st.execute("CREATE TABLE bp_d (id INT UNIQUE DEFERRABLE INITIALLY DEFERRED)");
+            st.execute("INSERT INTO bp_d VALUES (1)");
+            // Every row runs; the deferred key is checked at COMMIT, which then rolls all of them back.
+            try (PreparedStatement ps = c.prepareStatement("INSERT INTO bp_d VALUES (?)")) {
+                for (int id : new int[] {2, 3, 1}) {
+                    ps.setInt(1, id);
+                    ps.addBatch();
+                }
+                BatchUpdateException e = assertThrows(BatchUpdateException.class, ps::executeBatch);
+                assertEquals("23505", e.getSQLState());
+                assertArrayEquals(new int[] {Statement.EXECUTE_FAILED, Statement.EXECUTE_FAILED, Statement.EXECUTE_FAILED},
+                        e.getUpdateCounts());
+            }
+            try (ResultSet rs = st.executeQuery("SELECT count(*) FROM bp_d")) {
+                rs.next();
+                assertEquals(1, rs.getInt(1));
+            }
+            assertTrue(c.getAutoCommit());
+            st.execute("DROP TABLE bp_d");
+        }
+    }
+
+    @Test
+    void aBatchReadingGeneratedKeysIsOneTransactionToo() throws SQLException {
+        try (Connection c = NusaTestServer.get().connect(); Statement st = c.createStatement()) {
+            table(st);
+            st.execute("INSERT INTO bp_t VALUES (100000, 'taken', 0)");
+            for (int at : new int[] {0, 2, 4}) {
+                try (PreparedStatement ps = c.prepareStatement("INSERT INTO bp_t VALUES (?, ?, 0)",
+                        Statement.RETURN_GENERATED_KEYS)) {
+                    addRows(ps, 5, at);
+                    assertNothingTookEffect(assertThrows(BatchUpdateException.class, ps::executeBatch), at,
+                            "generated keys, failing at " + at);
+                }
+                assertEquals(1, count(st, ""), "failing at " + at);
+            }
+            try (PreparedStatement ps = c.prepareStatement("INSERT INTO bp_t VALUES (?, ?, 0)",
+                    Statement.RETURN_GENERATED_KEYS)) {
+                addRows(ps, 3, -1);
+                assertArrayEquals(new int[] {1, 1, 1}, ps.executeBatch());
+            }
+            assertEquals(4, count(st, ""));
             st.execute("DROP TABLE bp_t");
         }
     }

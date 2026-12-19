@@ -698,10 +698,23 @@ final class Wire {
     static final int BATCH_CHUNK = 256;
 
     /**
+     * The update counts of a batch that failed at entry {@code failed}: one per entry before it, each
+     * {@link java.sql.Statement#EXECUTE_FAILED}. Those entries ran, but none of them takes effect: the
+     * batch runs in a transaction (its own in autocommit, or the caller's), which the failure ends or
+     * leaves failed, so they are rolled back with the failing entry.
+     */
+    static long[] undone(int failed) {
+        long[] counts = new long[failed];
+        java.util.Arrays.fill(counts, java.sql.Statement.EXECUTE_FAILED);
+        return counts;
+    }
+
+    /**
      * Runs a batch pipelined: for each row a Bind of {@code statements[i]} with {@code rows[i]} and
      * an Execute, then one Sync per {@link #BATCH_CHUNK} rows, then the replies are read. Returns
      * one update count per row. On an error the server skips the rest of the chunk; a
-     * {@link java.sql.BatchUpdateException} then carries the counts of the rows before it.
+     * {@link java.sql.BatchUpdateException} then has one count per row before it, each
+     * {@link java.sql.Statement#EXECUTE_FAILED} (see {@link #undone}).
      */
     synchronized long[] executeBatch(List<String> statements, List<List<byte[]>> rows) throws SQLException {
         ensureUsable();
@@ -743,7 +756,7 @@ final class Wire {
             }
             if (error != null) {
                 throw new java.sql.BatchUpdateException("nusadb: batch entry " + done + " failed: " + error.getMessage(),
-                        error.getSQLState(), error.getErrorCode(), java.util.Arrays.copyOf(counts, done), error);
+                        error.getSQLState(), error.getErrorCode(), undone(done), error);
             }
         }
         return counts;
@@ -752,8 +765,9 @@ final class Wire {
     /**
      * Runs a {@code Statement} batch pipelined: up to {@link #BATCH_CHUNK} simple queries go out
      * before their replies (one ReadyForQuery each) are read. Returns one update count per query;
-     * the first failure is thrown as a {@link java.sql.BatchUpdateException} with the counts of the
-     * queries before it, after every reply of its chunk has been read.
+     * the first failure is thrown as a {@link java.sql.BatchUpdateException} with one count per query
+     * before it, each {@link java.sql.Statement#EXECUTE_FAILED} (see {@link #undone}), after every
+     * reply of its chunk has been read.
      */
     synchronized long[] simpleBatch(List<String> queries) throws SQLException {
         ensureUsable();
@@ -795,7 +809,7 @@ final class Wire {
             }
             if (error != null) {
                 throw new java.sql.BatchUpdateException("nusadb: batch entry " + failed + " failed: " + error.getMessage(),
-                        error.getSQLState(), error.getErrorCode(), java.util.Arrays.copyOf(counts, failed), error);
+                        error.getSQLState(), error.getErrorCode(), undone(failed), error);
             }
         }
         return counts;

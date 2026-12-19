@@ -80,8 +80,9 @@ class LargeUpdateIT {
             st.addBatch("INSERT INTO large_it (id, v) VALUES (1, 2)");
             BatchUpdateException e = assertThrows(BatchUpdateException.class, st::executeLargeBatch);
             assertNotNull(e.getLargeUpdateCounts());
-            assertArrayEquals(new long[] {1L}, e.getLargeUpdateCounts());
-            assertArrayEquals(new int[] {1}, e.getUpdateCounts());
+            // The first insert ran, but the failure rolled it back with the batch.
+            assertArrayEquals(new long[] {Statement.EXECUTE_FAILED}, e.getLargeUpdateCounts());
+            assertArrayEquals(new int[] {Statement.EXECUTE_FAILED}, e.getUpdateCounts());
         }
     }
 

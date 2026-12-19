@@ -1,9 +1,11 @@
 package com.nusadb.jdbc;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.nusadb.testing.NusaTestServer;
+import java.sql.BatchUpdateException;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.PreparedStatement;
@@ -109,6 +111,46 @@ class BatchRewriteIT {
                 ps.addBatch();
                 assertEquals("[1, 1]", Arrays.toString(ps.executeBatch()));
             }
+        }
+    }
+
+    @Test
+    void aFailingRewrittenBatchLeavesNoneOfItsRows() throws SQLException {
+        int rows = 20_000; // two statements at 2 parameters per row
+        int per = InsertRewriter.MAX_PARAMS / 2;
+        try (Connection c = open(true); Statement st = c.createStatement()) {
+            st.execute("DROP TABLE IF EXISTS brw_f");
+            st.execute("CREATE TABLE brw_f (id INT PRIMARY KEY, name TEXT)");
+            st.execute("INSERT INTO brw_f VALUES (-1, 'taken')");
+            for (boolean autoCommit : new boolean[] {true, false}) {
+                c.setAutoCommit(autoCommit);
+                // The failing row in the first statement, first in the second, and last.
+                for (int at : new int[] {0, per, rows - 1}) {
+                    try (PreparedStatement ps = c.prepareStatement("INSERT INTO brw_f (id, name) VALUES (?, ?)")) {
+                        for (int i = 0; i < rows; i++) {
+                            ps.setInt(1, i == at ? -1 : i);
+                            ps.setString(2, "n" + i);
+                            ps.addBatch();
+                        }
+                        BatchUpdateException e = assertThrows(BatchUpdateException.class, ps::executeBatch);
+                        assertEquals("23505", e.getSQLState());
+                        // Per-row results are unknown: the rows of the statements before the failing one ran,
+                        // and the failure took them back.
+                        int before = at < per ? 0 : per;
+                        assertEquals(before, e.getUpdateCounts().length, "failing at " + at);
+                        assertTrue(Arrays.stream(e.getUpdateCounts()).allMatch(n -> n == Statement.EXECUTE_FAILED));
+                    }
+                    if (!autoCommit) {
+                        c.rollback();
+                    }
+                    try (ResultSet rs = st.executeQuery("SELECT count(*) FROM brw_f")) {
+                        rs.next();
+                        assertEquals(1, rs.getInt(1), "autoCommit " + autoCommit + ", failing at " + at);
+                    }
+                }
+            }
+            c.setAutoCommit(true);
+            st.execute("DROP TABLE brw_f");
         }
     }
 }

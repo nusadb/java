@@ -114,8 +114,8 @@ final class NusaConnection implements Connection, NusaListener {
     /**
      * Runs a pipelined batch of prepared portals. Inside a transaction it is part of that
      * transaction. In autocommit the whole batch is one transaction, committed at the end and rolled
-     * back if an entry fails, as a batch behaves on other servers; the server would otherwise commit
-     * every entry on its own, about a millisecond each.
+     * back if an entry fails; the server would otherwise commit every entry on its own, about a
+     * millisecond each, or (from 0.1.0-beta.25 on) every chunk of entries sent with one Sync.
      */
     long[] execBatch(List<String> statements, List<List<byte[]>> rows) throws SQLException {
         return rows.isEmpty() ? new long[0] : batchTransaction(() -> wire.executeBatch(statements, rows));
@@ -126,7 +126,13 @@ final class NusaConnection implements Connection, NusaListener {
         return queries.isEmpty() ? new long[0] : batchTransaction(() -> wire.simpleBatch(queries));
     }
 
-    private long[] batchTransaction(NusaStatement.WireCall<long[]> batch) throws SQLException {
+    /**
+     * Runs {@code batch}, which returns one update count per entry, as one transaction in autocommit
+     * and as part of the open transaction otherwise. A COMMIT that fails takes every entry back, so it
+     * is reported as a {@link java.sql.BatchUpdateException} whose counts are all
+     * {@link Statement#EXECUTE_FAILED}.
+     */
+    long[] batchTransaction(NusaStatement.WireCall<long[]> batch) throws SQLException {
         if (!autoCommit) {
             beginIfNeeded();
             return batch.call();
@@ -143,7 +149,12 @@ final class NusaConnection implements Connection, NusaListener {
             }
             throw e;
         }
-        wire.simpleQuery("COMMIT");
+        try {
+            wire.simpleQuery("COMMIT");
+        } catch (SQLException e) {
+            throw new java.sql.BatchUpdateException("nusadb: the batch could not be committed: " + e.getMessage(),
+                    e.getSQLState(), e.getErrorCode(), Wire.undone(counts.length), e);
+        }
         return counts;
     }
 
