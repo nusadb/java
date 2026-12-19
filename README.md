@@ -255,7 +255,7 @@ that succeed, run them one at a time with `executeUpdate`.
 In autocommit mode, when the batch's own transaction loses a write conflict or a deadlock
 (SQLState `40001` or `40P01`) and has been rolled back on a usable connection, the driver runs the
 whole batch again from its first entry, as the server does for a single statement in autocommit:
-up to 50 more attempts, each after a short random pause (below 0.2 ms at first, doubling, at most
+up to 50 more attempts, each after a short random pause (below 0.4 ms before the first retry, doubling, at most
 5 ms). The update counts, generated keys and any `BatchUpdateException` are those of the last
 attempt. Any other error is not retried, and neither is a batch inside your own transaction: there
 the conflict is yours to retry, with the whole transaction. Releases up to 0.3.2 reported such a
