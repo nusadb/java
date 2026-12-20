@@ -11,7 +11,7 @@ HikariCP 6) and Java 17.
 <dependency>
   <groupId>com.nusadb</groupId>
   <artifactId>nusadb-spring-boot-starter</artifactId>
-  <version>0.3.2</version>
+  <version>0.3.3</version>
 </dependency>
 ```
 
